@@ -11,15 +11,21 @@ use Illuminate\Support\Facades\Log;
 
 class MailTemplateController extends Controller
 {
-    public function list()
+    public function list(Request $request)
     {
-        $dbTemplates = MailTemplate::all()->keyBy('name');
+        $theme = $this->resolveTheme($request);
+        if ($theme === null) {
+            return $this->fail([422, '无效的模板主题']);
+        }
+
+        $dbTemplates = MailTemplate::where('theme', $theme)->get()->keyBy('name');
 
         $result = [];
         foreach (MailTemplate::TEMPLATES as $name => $meta) {
             $db = $dbTemplates->get($name);
             $result[] = [
                 'name' => $name,
+                'theme' => $theme,
                 'label' => $meta['label'],
                 'customized' => $db !== null,
                 'subject' => $db?->subject,
@@ -32,22 +38,30 @@ class MailTemplateController extends Controller
 
     public function get(Request $request)
     {
+        $theme = $this->resolveTheme($request);
+        if ($theme === null) {
+            return $this->fail([422, '无效的模板主题']);
+        }
+
         $name = $request->input('name');
-        $meta = MailTemplate::getMeta($name);
+        $meta = is_string($name) ? MailTemplate::getMeta($name) : null;
         if (!$meta) {
             return $this->fail([404, '模板不存在']);
         }
 
-        $db = MailTemplate::where('name', $name)->first();
+        $db = MailTemplate::where('name', $name)
+            ->where('theme', $theme)
+            ->first();
 
         return $this->success([
             'name' => $name,
+            'theme' => $theme,
             'label' => $meta['label'],
             'required_vars' => $meta['required_vars'],
             'optional_vars' => $meta['optional_vars'],
             'customized' => $db !== null,
-            'subject' => $db?->subject ?? $this->getDefaultSubject($name),
-            'content' => $db?->content ?? $this->getDefaultContent($name),
+            'subject' => $db?->subject ?? MailTemplate::getDefaultSubject($name, $theme),
+            'content' => $db?->content ?? $this->getDefaultContent($name, $theme),
         ]);
     }
 
@@ -55,10 +69,12 @@ class MailTemplateController extends Controller
     {
         $params = $request->validate([
             'name' => 'required|string',
+            'theme' => 'nullable|string|in:' . implode(',', array_keys(MailTemplate::THEMES)),
             'subject' => 'required|string|max:255',
             'content' => 'required|string',
         ]);
 
+        $theme = !empty($params['theme']) ? $params['theme'] : MailTemplate::DEFAULT_THEME;
         $meta = MailTemplate::getMeta($params['name']);
         if (!$meta) {
             return $this->fail([404, '模板不存在']);
@@ -70,44 +86,61 @@ class MailTemplateController extends Controller
         }
 
         MailTemplate::updateOrCreate(
-            ['name' => $params['name']],
+            ['name' => $params['name'], 'theme' => $theme],
             ['subject' => $params['subject'], 'content' => $params['content']]
         );
-        Cache::forget("mail_template:{$params['name']}");
+        Cache::forget(MailTemplate::cacheKey($params['name'], $theme));
 
         return $this->success(true);
     }
 
     public function reset(Request $request)
     {
+        $theme = $this->resolveTheme($request);
+        if ($theme === null) {
+            return $this->fail([422, '无效的模板主题']);
+        }
+
         $name = $request->input('name');
-        $meta = MailTemplate::getMeta($name);
+        $meta = is_string($name) ? MailTemplate::getMeta($name) : null;
         if (!$meta) {
             return $this->fail([404, '模板不存在']);
         }
 
-        MailTemplate::where('name', $name)->delete();
-        Cache::forget("mail_template:{$name}");
+        MailTemplate::where('name', $name)
+            ->where('theme', $theme)
+            ->delete();
+        Cache::forget(MailTemplate::cacheKey($name, $theme));
         return $this->success(true);
     }
 
     public function test(Request $request)
     {
+        $theme = $this->resolveTheme($request);
+        if ($theme === null) {
+            return $this->fail([422, '无效的模板主题']);
+        }
+
         $name = $request->input('name');
-        $meta = MailTemplate::getMeta($name);
+        $meta = is_string($name) ? MailTemplate::getMeta($name) : null;
         if (!$meta) {
             return $this->fail([404, '模板不存在']);
         }
 
-        $email = $request->input('email', $request->user()->email);
-        $testVars = $this->getTestVars($name);
+        $email = $request->input('email') ?: $request->user()?->email;
+        if (!is_string($email) || trim($email) === '') {
+            return $this->fail([422, '收件人邮箱不能为空']);
+        }
+        $testVars = $this->getTestVars($name, $theme);
 
         try {
             $log = MailService::sendEmail([
                 'email' => $email,
-                'subject' => $this->getTestSubject($name),
+                'subject' => '',
                 'template_name' => $name,
                 'template_value' => $testVars,
+                'force_theme' => $theme,
+                'use_template_subject' => true,
             ]);
 
             if ($log['error']) {
@@ -120,23 +153,25 @@ class MailTemplateController extends Controller
         }
     }
 
-    private function getTestSubject(string $name): string
+    private function resolveTheme(Request $request): ?string
     {
-        $appName = admin_setting('app_name', 'XBoard');
-        return match ($name) {
-            'verify' => "{$appName} - 验证码测试",
-            'notify' => "{$appName} - 通知测试",
-            'remindExpire' => "{$appName} - 到期提醒测试",
-            'remindTraffic' => "{$appName} - 流量提醒测试",
-            'mailLogin' => "{$appName} - 登录链接测试",
-            default => "{$appName} - 邮件测试",
-        };
+        $theme = $request->input('theme');
+        if ($theme === null || $theme === '') {
+            return MailTemplate::DEFAULT_THEME;
+        }
+        if (!is_string($theme) || !MailTemplate::isValidTheme($theme)) {
+            return null;
+        }
+        return $theme;
     }
 
-    private function getTestVars(string $name): array
+    private function getTestVars(string $name, string $theme = MailTemplate::DEFAULT_THEME): array
     {
         $appName = admin_setting('app_name', 'XBoard');
         $appUrl = admin_setting('app_url', 'https://example.com');
+        $notifyContent = $theme === 'default_tw'
+            ? '這是一封測試通知郵件。'
+            : '这是一封测试通知邮件。';
 
         return match ($name) {
             'verify' => [
@@ -146,14 +181,14 @@ class MailTemplateController extends Controller
             ],
             'notify' => [
                 'name' => $appName,
-                'content' => '这是一封测试通知邮件。',
+                'content' => $notifyContent,
                 'url' => $appUrl,
             ],
             'remindExpire' => [
                 'name' => $appName,
                 'url' => $appUrl,
             ],
-            'remindTraffic' => [
+            'remindTraffic', 'remindTrafficExhausted' => [
                 'name' => $appName,
                 'url' => $appUrl,
             ],
@@ -166,26 +201,12 @@ class MailTemplateController extends Controller
         };
     }
 
-    private function getDefaultSubject(string $name): string
+    private function getDefaultContent(string $name, string $theme = MailTemplate::DEFAULT_THEME): string
     {
-        $appName = admin_setting('app_name', 'XBoard');
-        return match ($name) {
-            'verify' => "{$appName} - 邮箱验证码",
-            'notify' => "{$appName} - 站点通知",
-            'remindExpire' => "{$appName} - 服务即将到期",
-            'remindTraffic' => "{$appName} - 流量使用提醒",
-            'mailLogin' => "{$appName} - 邮件登录",
-            default => "{$appName}",
-        };
-    }
-
-    private function getDefaultContent(string $name): string
-    {
-        $theme = 'default';
-        $viewName = "mail.{$theme}.{$name}";
+        $normalizedTheme = MailTemplate::normalizeTheme($theme);
 
         try {
-            $viewPath = resource_path("views/mail/{$theme}/{$name}.blade.php");
+            $viewPath = resource_path("views/mail/{$normalizedTheme}/{$name}.blade.php");
             if (file_exists($viewPath)) {
                 $blade = file_get_contents($viewPath);
                 return self::bladeToPlaceholder($blade);
@@ -259,6 +280,7 @@ HTML;
             'notify' => $layout('网站通知', '{{content}}'),
             'remindExpire' => $layout('服务到期提醒', '您的服务即将在24小时内到期，如需继续使用请及时续费。'),
             'remindTraffic' => $layout('流量使用提醒', '您的流量使用已达到80%，请注意流量使用情况。'),
+            'remindTrafficExhausted' => $layout('您的流量已用尽', '您的套餐流量已用尽，如需继续使用请及时购买流量或升级套餐。'),
             'mailLogin' => $layout('登入到{{name}}', '您正在登入到{{name}}, 请在 5 分钟内点击下方链接进行登入。如果您未授权该登入请求，请无视。<a href="{{link}}">{{link}}</a>'),
             default => $layout('通知', '{{content}}'),
         };

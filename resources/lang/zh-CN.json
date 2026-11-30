@@ -89,6 +89,7 @@
     "Email format is incorrect": "邮箱格式不正确",
     "Password can not be empty": "密码不能为空",
     "The traffic usage in :app_name has reached 80%": "您的流量已使用 80%",
+    "Traffic allowance exhausted": "您的流量已用尽",
     "The service in :app_name is about to expire": "您的服务即将到期",
     "The coupon can only be used :limit_use_with_user per person": "该优惠券每人只能用 :limit_use_with_user 次",
     "The coupon code cannot be used for this period": "此优惠券无法用于该付款周期",
