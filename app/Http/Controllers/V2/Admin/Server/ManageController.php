@@ -16,7 +16,10 @@ class ManageController extends Controller
 {
     public function getNodes(Request $request)
     {
-        $servers = ServerService::getAllServers()->map(function ($item) {
+        $traffic = ServerService::getMonthlyTrafficMap();
+        $servers = ServerService::getAllServers()->map(function ($item) use ($traffic) {
+            ['u' => $item->u, 'd' => $item->d] =
+                ServerService::resolveEffectiveMonthlyTraffic($item, $traffic[$item->id] ?? []);
             $item['groups'] = ServerGroup::whereIn('id', $item['group_ids'] ?? [])->get(['name', 'id']);
             $item['parent'] = $item->parent;
             return $item;
@@ -173,9 +176,7 @@ class ManageController extends Controller
         }
 
         try {
-            $server->u = 0;
-            $server->d = 0;
-            $server->save();
+            ServerService::resetMonthlyTraffic([$server->id]);
             
             Log::info("Server {$server->id} ({$server->name}) traffic reset by admin");
             return $this->success(true);
@@ -203,10 +204,7 @@ class ManageController extends Controller
         }
 
         try {
-            Server::whereIn('id', $ids)->update([
-                'u' => 0,
-                'd' => 0,
-            ]);
+            ServerService::resetMonthlyTraffic($ids);
             
             Log::info("Servers " . implode(',', $ids) . " traffic reset by admin");
             return $this->success(true);
@@ -281,6 +279,9 @@ class ManageController extends Controller
         $copiedServer->code = null;
         $copiedServer->u = 0;
         $copiedServer->d = 0;
+        $copiedServer->monthly_traffic_reset_month = null;
+        $copiedServer->monthly_traffic_offset_u = 0;
+        $copiedServer->monthly_traffic_offset_d = 0;
         $copiedServer->save();
 
         return $this->success(true);

@@ -5,15 +5,73 @@ namespace App\Services;
 use App\Models\Server;
 use App\Models\ServerMachine;
 use App\Models\ServerRoute;
+use App\Models\StatServer;
 use App\Models\User;
 use App\Services\Plugin\HookManager;
 use App\Utils\CacheKey;
 use App\Utils\Helper;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Collection;
 
 class ServerService
 {
+    public static function getMonthlyTrafficMap(): array
+    {
+        $now = time();
+
+        return Cache::remember('server-monthly-traffic:' . date('Y-m', $now), 30, fn () => self::queryMonthlyTraffic($now));
+    }
+
+    public static function resolveEffectiveMonthlyTraffic(Server $server, array $rawTraffic): array
+    {
+        $u = $rawTraffic['u'] ?? 0;
+        $d = $rawTraffic['d'] ?? 0;
+
+        if ($server->monthly_traffic_reset_month === date('Y-m')) {
+            $u = max(0, $u - $server->monthly_traffic_offset_u);
+            $d = max(0, $d - $server->monthly_traffic_offset_d);
+        }
+
+        return ['u' => $u, 'd' => $d];
+    }
+
+    public static function resetMonthlyTraffic(array $ids): void
+    {
+        $month = DB::transaction(function () use ($ids) {
+            $servers = Server::whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get(['id']);
+            $now = time();
+            $month = date('Y-m', $now);
+            $traffic = self::queryMonthlyTraffic($now, $servers->modelKeys());
+
+            foreach ($servers as $server) {
+                $server->u = 0;
+                $server->d = 0;
+                $server->monthly_traffic_reset_month = $month;
+                $server->monthly_traffic_offset_u = $traffic[$server->id]['u'] ?? 0;
+                $server->monthly_traffic_offset_d = $traffic[$server->id]['d'] ?? 0;
+                $server->save();
+            }
+
+            return $month;
+        }, 3);
+
+        Cache::forget('server-monthly-traffic:' . $month);
+    }
+
+    private static function queryMonthlyTraffic(int $now, ?array $ids = null): array
+    {
+        return StatServer::where('record_at', '>=', strtotime(date('Y-m-01', $now)))
+            ->where('record_at', '<', $now)
+            ->when($ids !== null, fn ($query) => $query->whereIn('server_id', $ids))
+            ->selectRaw('server_id, SUM(u) as u, SUM(d) as d')
+            ->groupBy('server_id')
+            ->get()
+            ->mapWithKeys(fn (StatServer $stat) => [
+                $stat->server_id => ['u' => (int) $stat->u, 'd' => (int) $stat->d],
+            ])
+            ->all();
+    }
 
     /**
      * 获取所有服务器列表
@@ -56,16 +114,23 @@ class ServerService
     {
         $servers = Server::whereJsonContains('group_ids', (string) $user->group_id)
             ->where('show', true)
-            ->where(function ($query) {
-                $query->whereNull('transfer_enable')
-                    ->orWhere('transfer_enable', 0)
-                    ->orWhereRaw('u + d < transfer_enable');
-            })
             ->orderBy('sort', 'ASC')
-            ->get()
-            ->append(['last_check_at', 'last_push_at', 'online', 'is_online', 'available_status', 'cache_key', 'server_key']);
+            ->get();
 
-        $servers = collect($servers)->map(function ($server) use ($user) {
+        if ($servers->contains(fn (Server $server) => $server->transfer_enable > 0)) {
+            $traffic = self::getMonthlyTrafficMap();
+            $servers = $servers->filter(function (Server $server) use ($traffic) {
+                if ($server->transfer_enable <= 0) {
+                    return true;
+                }
+
+                $effective = self::resolveEffectiveMonthlyTraffic($server, $traffic[$server->id] ?? []);
+                return $effective['u'] + $effective['d'] < $server->transfer_enable;
+            })->values();
+        }
+
+        $servers->append(['last_check_at', 'last_push_at', 'online', 'is_online', 'available_status', 'cache_key', 'server_key']);
+        $servers = $servers->map(function ($server) use ($user) {
             // 判断动态端口
             if (str_contains($server->port, '-')) {
                 $port = $server->port;

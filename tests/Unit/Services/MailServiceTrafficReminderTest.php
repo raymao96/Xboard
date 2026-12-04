@@ -127,6 +127,7 @@ class MailServiceTrafficReminderTest extends TestCase
             'd' => 0,
             'banned' => 0,
             'remind_traffic' => 1,
+            'expired_at' => null,
         ], $overrides));
     }
 

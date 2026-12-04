@@ -113,6 +113,11 @@ class Server extends Model
     protected $table = 'v2_server';
 
     protected $guarded = ['id'];
+    protected $hidden = [
+        'monthly_traffic_reset_month',
+        'monthly_traffic_offset_u',
+        'monthly_traffic_offset_d',
+    ];
     protected $casts = [
         'group_ids' => 'array',
         'route_ids' => 'array',
@@ -132,6 +137,8 @@ class Server extends Model
         'transfer_enable' => 'integer',
         'u' => 'integer',
         'd' => 'integer',
+        'monthly_traffic_offset_u' => 'integer',
+        'monthly_traffic_offset_d' => 'integer',
         'machine_id' => 'integer',
     ];
 

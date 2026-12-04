@@ -4,6 +4,7 @@
 namespace App\Jobs;
 
 use App\Models\StatUser;
+use App\Models\StatUserServer;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -51,14 +52,51 @@ class StatUserJob implements ShouldQueue
             ? strtotime(date('Y-m-01'))
             : strtotime(date('Y-m-d'));
 
-        foreach ($this->data as $uid => $v) {
-            try {
-                $this->processUserStat($uid, $v, $recordAt);
-            } catch (\Exception $e) {
-                Log::error('StatUserJob failed for user ' . $uid . ': ' . $e->getMessage());
-                throw $e;
-            }
+        try {
+            DB::transaction(function () use ($recordAt) {
+                foreach ($this->data as $uid => $v) {
+                    $this->processUserStat($uid, $v, $recordAt);
+                    $this->processUserServerStat($uid, $v, $recordAt);
+                }
+            }, 3);
+        } catch (\Exception $e) {
+            Log::error('StatUserJob failed for server ' . $this->server['id'] . ': ' . $e->getMessage());
+            throw $e;
         }
+    }
+
+    protected function processUserServerStat(int $uid, array $v, int $recordAt): void
+    {
+        $key = [
+            'user_id' => $uid,
+            'server_id' => $this->server['id'],
+            'server_rate' => number_format($this->server['rate'], 2, '.', ''),
+            'record_at' => $recordAt,
+            'record_type' => $this->recordType,
+        ];
+        $traffic = [
+            'u' => intval($v[0] * $this->server['rate']),
+            'd' => intval($v[1] * $this->server['rate']),
+        ];
+        $now = time();
+        $values = $key + $traffic + ['created_at' => $now, 'updated_at' => $now];
+        $query = StatUserServer::query()->toBase();
+
+        if ($query->getConnection()->getDriverName() === 'sqlite') {
+            // SQLite has no unique index for this bucket. Keep the update/insert in the job transaction.
+            if ($query->where($key)->incrementEach($traffic, ['updated_at' => $now]) === 0) {
+                $query->insert($values);
+            }
+            return;
+        }
+
+        $postgres = $query->getConnection()->getDriverName() === 'pgsql';
+        $table = $query->getGrammar()->wrapTable($query->from);
+        $query->upsert($values, array_keys($key), [
+            'u' => DB::raw($postgres ? "{$table}.u + EXCLUDED.u" : 'u + VALUES(u)'),
+            'd' => DB::raw($postgres ? "{$table}.d + EXCLUDED.d" : 'd + VALUES(d)'),
+            'updated_at' => $now,
+        ]);
     }
 
     protected function processUserStat(int $uid, array $v, int $recordAt): void

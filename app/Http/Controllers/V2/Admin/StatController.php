@@ -9,6 +9,7 @@ use App\Models\Server;
 use App\Models\Stat;
 use App\Models\StatServer;
 use App\Models\StatUser;
+use App\Models\StatUserServer;
 use App\Models\Ticket;
 use App\Models\User;
 use App\Services\StatisticalService;
@@ -234,13 +235,32 @@ class StatController extends Controller
         ]);
 
         $pageSize = $request->input('pageSize', 10);
-        $records = StatUser::orderBy('record_at', 'DESC')
-            ->where('user_id', $request->input('user_id'))
+        $userId = $request->input('user_id');
+        $records = StatUserServer::with('server:id,name')
+            ->where('user_id', $userId)
+            ->orderByDesc('record_at')
+            ->orderByDesc('id')
             ->paginate($pageSize);
 
-        $data = $records->items();
+        if ($records->total() === 0) {
+            $records = StatUser::where('user_id', $userId)
+                ->orderByDesc('record_at')
+                ->orderByDesc('id')
+                ->paginate($pageSize)
+                ->through(fn (StatUser $record) => $record->toArray() + [
+                    'server_id' => null,
+                    'server_name' => null,
+                ]);
+        } else {
+            $records->through(function (StatUserServer $record) {
+                $name = $record->server?->name ?: "Node #{$record->server_id}";
+
+                return $record->unsetRelation('server')->toArray() + ['server_name' => $name];
+            });
+        }
+
         return [
-            'data' => $data,
+            'data' => $records->items(),
             'total' => $records->total(),
         ];
     }
@@ -285,6 +305,7 @@ class StatController extends Controller
         // 获取本月流量统计
         $monthTraffic = StatServer::where('record_at', '>=', $currentMonthStart)
             ->where('record_at', '<', time())
+            ->whereIn('server_id', Server::select('id'))
             ->selectRaw('SUM(u) as upload, SUM(d) as download, SUM(u + d) as total')
             ->first();
 
