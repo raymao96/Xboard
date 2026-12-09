@@ -203,7 +203,8 @@ class ConfigController extends Controller
                 'subscribe_template_clashmeta' => subscribe_template('clashmeta') ?? '',
                 'subscribe_template_stash' => subscribe_template('stash') ?? '',
                 'subscribe_template_surge' => subscribe_template('surge') ?? '',
-                'subscribe_template_surfboard' => subscribe_template('surfboard') ?? ''
+                'subscribe_template_surfboard' => subscribe_template('surfboard') ?? '',
+                'subscribe_template_loon' => subscribe_template('loon') ?? ''
             ]
         ];
     }
@@ -219,6 +220,7 @@ class ConfigController extends Controller
             'subscribe_template_stash' => 'stash',
             'subscribe_template_surge' => 'surge',
             'subscribe_template_surfboard' => 'surfboard',
+            'subscribe_template_loon' => 'loon',
         ];
 
         foreach ($data as $k => $v) {

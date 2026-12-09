@@ -4,6 +4,7 @@ namespace App\Protocols;
 
 use App\Support\AbstractProtocol;
 use App\Models\Server;
+use App\Utils\Helper;
 
 class Loon extends AbstractProtocol
 {
@@ -19,42 +20,123 @@ class Loon extends AbstractProtocol
     ];
 
     protected $protocolRequirements = [
-        'loon.hysteria.protocol_settings.version' => [2 => '637'],
-        'loon.trojan.protocol_settings.tls' => [0 => '3.2.1', 1 => '3.2.1',2 => '999.9.9'],
+        'loon.hysteria.protocol_settings.version' => [2 => '3.1.0'],
+        'loon.trojan.protocol_settings.tls' => [0 => '3.2.1', 1 => '3.2.1', 2 => '999.9.9'],
     ];
+
+    protected function isCompatible($server)
+    {
+        if (
+            $this->clientName === 'loon'
+            && !blank($this->clientVersion)
+            && ($server['type'] ?? null) === Server::TYPE_HYSTERIA
+            && (int) data_get($server, 'protocol_settings.version') === 2
+        ) {
+            $clientVersion = ltrim((string) $this->clientVersion, 'vV');
+            $minVersion = str_contains($clientVersion, '.') ? '3.1.0' : '637';
+
+            return version_compare($clientVersion, $minVersion, '>=');
+        }
+
+        return parent::isCompatible($server);
+    }
 
     public function handle()
     {
         $servers = $this->servers;
         $user = $this->user;
 
-        $uri = '';
+        $proxies = '';
+        $proxyNames = [];
 
         foreach ($servers as $item) {
-            if (
-                $item['type'] === Server::TYPE_SHADOWSOCKS
-            ) {
-                $uri .= self::buildShadowsocks($item['password'], $item);
-            }
-            if ($item['type'] === Server::TYPE_VMESS) {
-                $uri .= self::buildVmess($item['password'], $item);
-            }
-            if ($item['type'] === Server::TYPE_TROJAN) {
-                $uri .= self::buildTrojan($item['password'], $item);
-            }
-            if ($item['type'] === Server::TYPE_HYSTERIA) {
-                $uri .= self::buildHysteria($item['password'], $item, $user);
-            }
-            if ($item['type'] === Server::TYPE_VLESS) {
-                $uri .= self::buildVless($item['password'], $item);
-            }
-            if ($item['type'] === Server::TYPE_ANYTLS) {
-                $uri .= self::buildAnyTLS($item['password'], $item);
+            $node = match ($item['type']) {
+                Server::TYPE_SHADOWSOCKS => self::buildShadowsocks($item['password'], $item),
+                Server::TYPE_VMESS => self::buildVmess($item['password'], $item),
+                Server::TYPE_TROJAN => self::buildTrojan($item['password'], $item),
+                Server::TYPE_HYSTERIA => self::buildHysteria($item['password'], $item, $user),
+                Server::TYPE_VLESS => self::buildVless($item['password'], $item),
+                Server::TYPE_ANYTLS => self::buildAnyTLS($item['password'], $item),
+                default => '',
+            };
+            if ($node !== '' && $node !== null) {
+                $proxies .= $node;
+                $proxyNames[] = $item['name'];
             }
         }
-        return response($uri)
-            ->header('content-type', 'text/plain')
-            ->header('Subscription-Userinfo', "upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}");
+
+        $userInfo = "upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}";
+        $isNodelist = request()->boolean('nodelist');
+        $template = $isNodelist ? null : subscribe_template('loon');
+
+        if ($isNodelist || blank($template)) {
+            return response($proxies)
+                ->header('content-type', 'text/plain')
+                ->header('Subscription-Userinfo', $userInfo);
+        }
+
+        $appName = admin_setting('app_name', 'XBoard');
+        $subsURL = Helper::getSubscribeUrl($user['token']);
+        $subsDomain = parse_url($subsURL, PHP_URL_HOST) ?: '';
+        $nodelistURL = self::buildNodelistUrl($subsURL);
+        $proxyGroup = implode(', ', $proxyNames);
+
+        $upload = round($user['u'] / (1024 * 1024 * 1024), 2);
+        $download = round($user['d'] / (1024 * 1024 * 1024), 2);
+        $useTraffic = round($upload + $download, 2);
+        $totalTraffic = round($user['transfer_enable'] / (1024 * 1024 * 1024), 2);
+        $unusedTraffic = round($totalTraffic - $useTraffic, 2);
+        $expireDate = ($user['expired_at'] ?? null) === null ? '长期有效' : date('Y-m-d H:i:s', $user['expired_at']);
+        $subscribeInfo = "title={$appName}订阅信息, content=上传流量：{$upload}GB\\n下载流量：{$download}GB\\n剩余流量：{$unusedTraffic}GB\\n套餐流量：{$totalTraffic}GB\\n到期时间：{$expireDate}";
+
+        $hasProxiesPlaceholder = str_contains($template, '$proxies');
+        $usesRemoteProxy = str_contains($template, '$nodelist_link')
+            || (bool) preg_match('/^\[Remote Proxy\][ \t\r]*$/m', $template);
+        $content = strtr($template, [
+            '$subs_link' => $subsURL,
+            '$nodelist_link' => $nodelistURL,
+            '$subs_domain' => $subsDomain,
+            '$proxies' => $proxies,
+            '$proxy_group' => $proxyGroup,
+            '$app_name' => $appName,
+            '$subscribe_info' => $subscribeInfo,
+        ]);
+
+        if (!$hasProxiesPlaceholder && !$usesRemoteProxy && $proxies !== '') {
+            $content = preg_replace_callback(
+                '/^(\[Proxy\][ \t]*)(\r?\n|$)/m',
+                static fn(array $matches): string => $matches[1] . ($matches[2] !== '' ? $matches[2] : "\r\n") . $proxies,
+                $content,
+                1
+            ) ?? $content;
+        }
+
+        $timestamp = now()->format('Ymd_Hi');
+        $filename = rawurlencode("{$appName}_{$timestamp}.conf");
+
+        return response($content)
+            ->header('content-type', 'text/plain; charset=utf-8')
+            ->header('Subscription-Userinfo', $userInfo)
+            ->header('profile-update-interval', '24')
+            ->header('content-disposition', "attachment;filename*=UTF-8''{$filename}");
+    }
+
+    /**
+     * Build a subscription URL with nodelist=1 without duplicating query parameters.
+     */
+    private static function buildNodelistUrl(string $subsUrl): string
+    {
+        if (preg_match('/[?&]nodelist=/', $subsUrl)) {
+            return preg_replace('/([?&])nodelist=[^&]*/', '$1nodelist=1', $subsUrl, 1) ?? $subsUrl;
+        }
+
+        if (str_contains($subsUrl, '?')) {
+            return str_ends_with($subsUrl, '?') || str_ends_with($subsUrl, '&')
+                ? $subsUrl . 'nodelist=1'
+                : $subsUrl . '&nodelist=1';
+        }
+
+        return $subsUrl . '?nodelist=1';
     }
 
 
@@ -337,29 +419,53 @@ class Loon extends AbstractProtocol
 		return $uri;
 	}
 
-    public static function buildHysteria($password, $server, $user)
+    public static function buildHysteria($password, $server, $user = null)
     {
-        $protocol_settings = $server['protocol_settings'];
-        if ($protocol_settings['version'] != 2) {
-            return;
+        $protocol_settings = data_get($server, 'protocol_settings', []);
+        if ((int) data_get($protocol_settings, 'version') !== 2) {
+            return '';
         }
+
         $config = [
             "{$server['name']}=Hysteria2",
             $server['host'],
             $server['port'],
-            $password,
-            $protocol_settings['tls']['server_name'] ? "sni={$protocol_settings['tls']['server_name']}" : "(null)"
+            "\"{$password}\"",
         ];
-        if (data_get($protocol_settings, 'tls.allow_insecure'))
-            $config[] = "skip-cert-verify=true";
+
+        if ($serverName = data_get($protocol_settings, 'tls.server_name')) {
+            $config[] = "sni={$serverName}";
+        }
+
+        $config[] = 'skip-cert-verify=' . (data_get($protocol_settings, 'tls.allow_insecure', false) ? 'true' : 'false');
+
+        if (data_get($protocol_settings, 'obfs.open')) {
+            $obfsPassword = data_get($protocol_settings, 'obfs.password');
+            if ($obfsPassword !== null && $obfsPassword !== '') {
+                if (data_get($protocol_settings, 'obfs.type') === 'gecko') {
+                    $config[] = "gecko-password=\"{$obfsPassword}\"";
+                } else {
+                    $config[] = "salamander-password={$obfsPassword}";
+                }
+            }
+        }
+
+        if ($ports = data_get($server, 'ports')) {
+            $ports = str_replace('-', ':', (string) $ports);
+            $config[] = "server-ports=\"{$ports}\"";
+        }
+
+        if ($hopInterval = data_get($protocol_settings, 'hop_interval')) {
+            $config[] = 'hop-interval=' . (int) $hopInterval;
+        }
+
         if ($down = data_get($protocol_settings, 'bandwidth.down')) {
             $config[] = "download-bandwidth={$down}";
         }
-        $config[] = "udp=true";
+
+        $config[] = 'udp=true';
         $config = array_filter($config);
-        $uri = implode(',', $config);
-        $uri .= "\r\n";
-        return $uri;
+        return implode(',', $config) . "\r\n";
     }
     
     public static function buildAnyTLS($password, $server)
