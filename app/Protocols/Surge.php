@@ -254,6 +254,12 @@ class Surge extends AbstractProtocol
         if (data_get($protocol_settings, 'tls.allow_insecure')) {
             $config[] = !!data_get($protocol_settings, 'tls.allow_insecure') ? 'skip-cert-verify=true' : 'skip-cert-verify=false';
         }
+        if (data_get($protocol_settings, 'obfs.open')) {
+            $obfsPassword = data_get($protocol_settings, 'obfs.password');
+            if ($obfsPassword !== null && $obfsPassword !== '' && data_get($protocol_settings, 'obfs.type') === 'gecko') {
+                $config[] = "gecko-password={$obfsPassword}";
+            }
+        }
         $config = array_filter($config);
         $uri = implode(',', $config);
         $uri .= "\r\n";

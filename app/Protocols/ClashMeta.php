@@ -79,6 +79,9 @@ class ClashMeta extends AbstractProtocol
         'flclash.hysteria.protocol_settings.version' => [
             2 => '0.8.0',
         ],
+        'meta.hysteria.protocol_settings.obfs.type' => [
+            'gecko' => '1.19.34',
+        ],
         'meta.vmess.protocol_settings.tls_settings.ech.enabled' => [
             1 => '1.19.9',
         ],

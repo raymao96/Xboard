@@ -29,6 +29,38 @@ class Shadowrocket extends AbstractProtocol
         ],
     ];
 
+    protected function filterServersByVersion()
+    {
+        $servers = parent::filterServersByVersion();
+
+        if (!blank($this->clientName) && !blank($this->clientVersion) && isset($this->protocolRequirements[$this->clientName])) {
+            return $servers;
+        }
+
+        return collect($servers)
+            ->filter(fn($server) => $this->isCompatible($server))
+            ->values()
+            ->all();
+    }
+
+    protected function isCompatible($server)
+    {
+        if (
+            ($server['type'] ?? null) === Server::TYPE_HYSTERIA
+            && (int) data_get($server, 'protocol_settings.version') === 2
+            && data_get($server, 'protocol_settings.obfs.open')
+            && data_get($server, 'protocol_settings.obfs.type') === 'gecko'
+        ) {
+            return false;
+        }
+
+        if (blank($this->clientName) || blank($this->clientVersion)) {
+            return true;
+        }
+
+        return parent::isCompatible($server);
+    }
+
     public function handle()
     {
         $servers = $this->servers;

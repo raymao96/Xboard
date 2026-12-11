@@ -337,7 +337,7 @@ class General extends AbstractProtocol
 
         if ($version === 2) {
             if (data_get($protocol_settings, 'obfs.open')) {
-                $params['obfs'] = 'salamander';
+                $params['obfs'] = data_get($protocol_settings, 'obfs.type') ?: 'salamander';
                 $params['obfs-password'] = data_get($protocol_settings, 'obfs.password');
             }
             if (isset($server['ports'])) {
