@@ -67,25 +67,32 @@ class Clash extends AbstractProtocol
 
         $config['proxies'] = array_merge($config['proxies'] ? $config['proxies'] : [], $proxy);
         foreach ($config['proxy-groups'] as $k => $v) {
-            if (!is_array($config['proxy-groups'][$k]['proxies']))
+            if (!is_array($config['proxy-groups'][$k]['proxies'] ?? null)) {
                 $config['proxy-groups'][$k]['proxies'] = [];
-            $isFilter = false;
-            foreach ($config['proxy-groups'][$k]['proxies'] as $src) {
-                foreach ($proxies as $dst) {
-                    if (!$this->isRegex($src))
-                        continue;
-                    $isFilter = true;
-                    $config['proxy-groups'][$k]['proxies'] = array_values(array_diff($config['proxy-groups'][$k]['proxies'], [$src]));
-                    if ($this->isMatch($src, $dst)) {
-                        array_push($config['proxy-groups'][$k]['proxies'], $dst);
-                    }
-                }
-                if ($isFilter)
-                    continue;
             }
-            if ($isFilter)
-                continue;
-            $config['proxy-groups'][$k]['proxies'] = array_merge($config['proxy-groups'][$k]['proxies'], $proxies);
+            $expanded = [];
+            $hasDynamicExpansion = false;
+            foreach ($config['proxy-groups'][$k]['proxies'] as $src) {
+                if ($src === '{all}') {
+                    $hasDynamicExpansion = true;
+                    $expanded = array_merge($expanded, $proxies);
+                    continue;
+                }
+                if ($this->isRegex($src)) {
+                    $hasDynamicExpansion = true;
+                    foreach ($proxies as $dst) {
+                        if ($this->isMatch($src, $dst)) {
+                            $expanded[] = $dst;
+                        }
+                    }
+                    continue;
+                }
+                $expanded[] = $src;
+            }
+            if (!$hasDynamicExpansion) {
+                $expanded = array_merge($expanded, $proxies);
+            }
+            $config['proxy-groups'][$k]['proxies'] = array_values(array_unique($expanded));
         }
 
         $config['proxy-groups'] = array_filter($config['proxy-groups'], function ($group) {
