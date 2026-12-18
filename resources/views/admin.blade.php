@@ -53,7 +53,8 @@
     }
 
     foreach (glob(public_path('assets/admin/locales/*.js')) ?: [] as $localeFile) {
-      $locales[] = 'locales/' . basename($localeFile);
+      $localeHash = substr(md5_file($localeFile) ?: (string) filemtime($localeFile), 0, 8);
+      $locales[] = 'locales/' . basename($localeFile) . '?v=' . $localeHash;
     }
     sort($locales);
   @endphp
