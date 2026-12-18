@@ -236,6 +236,7 @@ class StatController extends Controller
 
         $pageSize = $request->input('pageSize', 10);
         $userId = $request->input('user_id');
+        $useLegacy = false;
         $records = StatUserServer::with('server:id,name')
             ->where('user_id', $userId)
             ->orderByDesc('record_at')
@@ -243,6 +244,7 @@ class StatController extends Controller
             ->paginate($pageSize);
 
         if ($records->total() === 0) {
+            $useLegacy = true;
             $records = StatUser::where('user_id', $userId)
                 ->orderByDesc('record_at')
                 ->orderByDesc('id')
@@ -259,9 +261,46 @@ class StatController extends Controller
             });
         }
 
+        $items = $records->items();
+        $dailyTotals = [];
+        $recordAts = array_values(array_unique(array_filter(
+            array_column($items, 'record_at'),
+            fn ($v) => $v !== null
+        )));
+
+        if (!empty($recordAts)) {
+            $modelClass = $useLegacy ? StatUser::class : StatUserServer::class;
+            $dailyRows = $modelClass::where('user_id', $userId)
+                ->whereIn('record_at', $recordAts)
+                ->get(['record_at', 'u', 'd', 'server_rate']);
+
+            $grouped = [];
+            foreach ($dailyRows as $row) {
+                $key = (string) $row->record_at;
+                if (!isset($grouped[$key])) {
+                    $grouped[$key] = ['u' => 0.0, 'd' => 0.0, 'total' => 0, 'count' => 0];
+                }
+                $rate = (float) $row->server_rate;
+                $grouped[$key]['u'] += $rate > 0 ? $row->u / $rate : (float) $row->u;
+                $grouped[$key]['d'] += $rate > 0 ? $row->d / $rate : (float) $row->d;
+                $grouped[$key]['total'] += (int) $row->u + (int) $row->d;
+                $grouped[$key]['count']++;
+            }
+
+            foreach ($grouped as $key => $totals) {
+                $dailyTotals[$key] = [
+                    'u' => (int) round($totals['u']),
+                    'd' => (int) round($totals['d']),
+                    'total' => $totals['total'],
+                    'count' => $totals['count'],
+                ];
+            }
+        }
+
         return [
-            'data' => $records->items(),
+            'data' => $items,
             'total' => $records->total(),
+            'daily_totals' => $dailyTotals,
         ];
     }
 

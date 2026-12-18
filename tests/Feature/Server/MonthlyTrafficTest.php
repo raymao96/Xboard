@@ -189,9 +189,14 @@ class MonthlyTrafficTest extends TestCase
 
         $request = new Request(['user_id' => $user->id, 'pageSize' => 1]);
         $stat = app(StatController::class);
-        $legacyRecord = $stat->getStatUser($request)['data'][0];
+        $legacyResponse = $stat->getStatUser($request);
+        $legacyRecord = $legacyResponse['data'][0];
         $this->assertNull($legacyRecord['server_id']);
         $this->assertNull($legacyRecord['server_name']);
+        $this->assertSame(
+            [(string) $day => ['u' => 1, 'd' => 1, 'total' => 3, 'count' => 1]],
+            $legacyResponse['daily_totals']
+        );
 
         Redis::shouldReceive('sadd')->with('traffic:pending_check', $user->id)->times(3);
         foreach ([$first, $first, $second] as $node) {
@@ -204,15 +209,19 @@ class MonthlyTrafficTest extends TestCase
         $this->assertSame(14, (int) StatUserServer::where('server_id', $first->id)->value('u'));
         $this->assertSame(26, (int) StatUserServer::where('server_id', $first->id)->value('d'));
 
+        $expectedDailyTotals = [(string) $day => ['u' => 14, 'd' => 26, 'total' => 60, 'count' => 2]];
         $records = $stat->getStatUser($request);
         $this->assertSame(2, $records['total']);
         $this->assertSame($second->id, $records['data'][0]['server_id']);
         $this->assertSame('Second', $records['data'][0]['server_name']);
+        $this->assertSame($expectedDailyTotals, $records['daily_totals']);
         $originalRequest = app('request');
         app()->instance('request', Request::create('/', 'GET', ['page' => 2]));
-        $this->assertSame($first->id, $stat->getStatUser($request)['data'][0]['server_id']);
+        $page2 = $stat->getStatUser($request);
+        $this->assertSame($first->id, $page2['data'][0]['server_id']);
+        $this->assertSame($expectedDailyTotals, $page2['daily_totals']);
         app()->instance('request', Request::create('/', 'GET', ['page' => 3]));
-        $this->assertSame(['data' => [], 'total' => 2], $stat->getStatUser($request));
+        $this->assertSame(['data' => [], 'total' => 2, 'daily_totals' => []], $stat->getStatUser($request));
         app()->instance('request', $originalRequest);
         $second->delete();
         $this->assertSame("Node #{$second->id}", $stat->getStatUser($request)['data'][0]['server_name']);
