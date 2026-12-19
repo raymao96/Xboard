@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Ticket;
 use App\Models\TicketHiddenUser;
 use App\Models\User;
+use App\Services\TicketAttachmentService;
 use App\Services\TicketService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
@@ -143,16 +144,22 @@ class TicketController extends Controller
     {
         $request->validate([
             'id' => 'required|numeric',
-            'message' => 'required|string'
+            'message' => 'nullable|string'
         ], [
             'id.required' => '工单ID不能为空',
-            'message.required' => '消息不能为空'
         ]);
+        $rawMessage = $request->input('message');
+        $message = is_string($rawMessage) ? $rawMessage : '';
+        $attachments = app(TicketAttachmentService::class)->extractFiles($request);
+        if (trim($message) === '' && empty($attachments)) {
+            return $this->fail([422, '消息或图片不能同时为空']);
+        }
         $ticketService = new TicketService();
         $ticketService->replyByAdmin(
             $request->input('id'),
-            $request->input('message'),
-            $request->user()->id
+            $message,
+            $request->user()->id,
+            $attachments
         );
         return $this->success(true);
     }

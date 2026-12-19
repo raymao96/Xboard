@@ -76,7 +76,7 @@ class TicketService
         }
     }
 
-    public function replyByAdmin($ticketId, $message, $userId): void
+    public function replyByAdmin($ticketId, $message, $userId, array $attachments = []): void
     {
         $ticket = Ticket::where('id', $ticketId)->first();
         if (!$ticket) {
@@ -89,7 +89,7 @@ class TicketService
             ->exists()) {
             throw new ApiException(__('There are other unresolved tickets'));
         }
-        $ticketMessage = $this->reply($ticket, $message, $userId);
+        $ticketMessage = $this->reply($ticket, (string) $message, $userId, $attachments);
         if (!$ticketMessage) {
             throw new ApiException(__('Ticket reply failed'));
         }
@@ -98,7 +98,7 @@ class TicketService
             $ticket->save();
         }
         HookManager::call('ticket.reply.admin.after', [$ticket, $ticketMessage]);
-        $this->sendEmailNotify($ticket, $ticketMessage);
+        $this->sendEmailNotify($ticket, $ticketMessage, count($attachments));
     }
 
     public function openByAdmin($ticketId): void
@@ -177,7 +177,7 @@ class TicketService
     }
 
     // 半小时内不再重复通知
-    private function sendEmailNotify(Ticket $ticket, TicketMessage $ticketMessage)
+    private function sendEmailNotify(Ticket $ticket, TicketMessage $ticketMessage, int $attachmentCount = 0)
     {
 	$user = User::find($ticket->user_id);
 	
@@ -192,18 +192,62 @@ class TicketService
             $subject = $isTw ? '您的問題有新回覆' : '您的工单得到了回复';
             $labelSubject = $isTw ? '主題' : '主题';
             $labelReply = $isTw ? '回覆內容' : '回复内容';
+            $rawMessage = (string) $ticketMessage->message;
+            $attachments = $ticketMessage->attachments()
+                ->whereNull('pruned_at')
+                ->orderBy('id')
+                ->get();
 
-            SendEmailJob::dispatch([
+            $imageTags = [];
+            $inlineImages = [];
+            foreach ($attachments as $attachment) {
+                $ext = $attachment->mime_type === 'image/png' ? 'png' : 'jpg';
+                $cid = 'ticket-attachment-' . $attachment->id . '.' . $ext;
+                $escapedCid = e($cid);
+                $escapedName = e($attachment->original_name);
+                $imageTags[] = '<div style="margin-top:12px;"><img src="cid:' . $escapedCid . '" alt="' . $escapedName . '" style="max-width:100%;height:auto;border-radius:8px;border:1px solid #e4e4e7;display:block;" /></div>';
+                $inlineImages[] = [
+                    'disk' => TicketAttachmentService::DISK,
+                    'path' => (string) $attachment->storage_path,
+                    'cid' => $cid,
+                    'mime_type' => (string) $attachment->mime_type,
+                ];
+            }
+
+            $templateValue = [
+                'name' => admin_setting('app_name', 'XBoard'),
+                'url' => admin_setting('app_url'),
+            ];
+
+            $jobParams = [
                 'email' => $user->email,
                 'subject' => $subject,
                 'template_name' => 'notify',
-                'template_value' => [
-                    'name' => admin_setting('app_name', 'XBoard'),
-                    'url' => admin_setting('app_url'),
-		    // --- 3. 組裝內容 ---
-                    'content' => "{$labelSubject}：{$ticket->subject}\r\n{$labelReply}：{$ticketMessage->message}"
-                ]
-            ]);
+            ];
+
+            if (!empty($imageTags)) {
+                $escapedSubject = e((string) $ticket->subject);
+                $escapedMessage = str_replace(["\r\n", "\r", "\n"], '<br>', e($rawMessage));
+                $replyLine = trim($rawMessage) === ''
+                    ? "{$labelReply}："
+                    : "{$labelReply}：{$escapedMessage}";
+                $templateValue['content_mode'] = 'html';
+                $templateValue['content'] = "{$labelSubject}：{$escapedSubject}<br>{$replyLine}" . implode('', $imageTags);
+                $jobParams['inline_images'] = $inlineImages;
+            } else {
+                $contentMessage = $rawMessage;
+                if ($attachmentCount > 0) {
+                    if (trim($contentMessage) === '') {
+                        $contentMessage = $isTw ? '[圖片附件]' : '[图片附件]';
+                    } else {
+                        $contentMessage .= $isTw ? ' [附圖片]' : ' [附图片]';
+                    }
+                }
+                $templateValue['content'] = "{$labelSubject}：{$ticket->subject}\r\n{$labelReply}：{$contentMessage}";
+            }
+
+            $jobParams['template_value'] = $templateValue;
+            SendEmailJob::dispatch($jobParams);
         }
     }
 }

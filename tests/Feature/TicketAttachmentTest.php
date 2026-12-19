@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Exceptions\ApiException;
 use App\Http\Controllers\V2\Admin\TicketController as AdminTicketController;
+use App\Jobs\SendEmailJob;
 use App\Models\Ticket;
 use App\Models\TicketAttachment;
 use App\Models\TicketMessage;
@@ -69,7 +70,7 @@ class TicketAttachmentTest extends TestCase
         parent::tearDown();
     }
 
-    private function user(string $email = 'customer@example.test', bool $admin = false): User
+    private function user(string $email = 'customer@example.test', bool $admin = false, ?string $remarks = null): User
     {
         $id = DB::table('v2_user')->insertGetId([
             'email' => $email,
@@ -77,11 +78,32 @@ class TicketAttachmentTest extends TestCase
             'token' => bin2hex(random_bytes(16)),
             'uuid' => (string) Str::uuid(),
             'is_admin' => $admin,
+            'remarks' => $remarks,
             'created_at' => time(),
             'updated_at' => time(),
         ]);
 
         return User::findOrFail($id);
+    }
+
+    private function adminTicketRoute(string $method): string
+    {
+        $route = collect(app('router')->getRoutes()->getRoutes())->first(
+            fn ($route) => $route->getActionName() === AdminTicketController::class . '@' . $method
+        );
+        $this->assertNotNull($route, "Admin ticket route for {$method} not found");
+
+        return '/' . $route->uri();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function extractEmailJobParams(SendEmailJob $job): array
+    {
+        $property = new \ReflectionProperty($job, 'params');
+
+        return $property->getValue($job);
     }
 
     private function ticket(User $user, int $status = Ticket::STATUS_OPENING, string $message = 'Initial message'): Ticket
@@ -555,5 +577,322 @@ class TicketAttachmentTest extends TestCase
 
         $octaneConfig = require base_path('config/octane.php');
         $this->assertSame(16 * 1024 * 1024, $octaneConfig['swoole']['options']['package_max_length'] ?? null);
+    }
+
+    public function test_admin_reply_with_text_and_images_returns_signed_urls_and_dispatches_tw_email(): void
+    {
+        $user = $this->user('tw-customer@example.test', false, 'TW-VIP');
+        $admin = $this->user('admin@example.test', true);
+        $ticket = $this->ticket($user);
+
+        Sanctum::actingAs($admin);
+        $replyResponse = $this->post($this->adminTicketRoute('reply'), [
+            'id' => $ticket->id,
+            'message' => '請確認這兩張截圖',
+            'attachments' => [
+                $this->jpgFile('admin-one.jpg'),
+                $this->pngFile('admin-two.png'),
+            ],
+        ], ['Accept' => 'application/json']);
+
+        $replyResponse->assertOk()->assertJsonPath('data', true);
+
+        $attachments = TicketAttachment::orderBy('id')->get();
+        $this->assertCount(2, $attachments);
+        foreach ($attachments as $attachment) {
+            $this->assertSame($admin->id, $attachment->user_id);
+            $this->assertMatchesRegularExpression('#^ticket_attachments/\d{4}/\d{2}/[0-9a-f-]+\.(jpg|jpeg|png)$#', $attachment->storage_path);
+            $this->assertTrue(Storage::disk('local')->exists($attachment->storage_path));
+            $this->assertFalse(str_contains($attachment->storage_path, 'public/'));
+        }
+
+        $adminFetch = $this->getJson($this->adminTicketRoute('fetch') . '?id=' . $ticket->id)
+            ->assertOk()
+            ->json('data.messages.1.attachments');
+
+        Sanctum::actingAs($user);
+        $userFetch = $this->getJson('/api/v1/user/ticket/fetch?id=' . $ticket->id)
+            ->assertOk()
+            ->json('data.message.1.attachments');
+
+        $expectedKeys = ['id', 'name', 'mime_type', 'size', 'expired', 'url'];
+        $this->assertCount(2, $adminFetch);
+        $this->assertCount(2, $userFetch);
+        $this->assertStringNotContainsString('storage_path', json_encode($adminFetch));
+        $this->assertStringNotContainsString('storage_path', json_encode($userFetch));
+
+        foreach ($adminFetch as $idx => $item) {
+            $this->assertSame($expectedKeys, array_keys($item));
+            $this->assertSame($expectedKeys, array_keys($userFetch[$idx]));
+            $this->assertSame($attachments[$idx]->id, $item['id']);
+            $this->assertSame($attachments[$idx]->id, $userFetch[$idx]['id']);
+            $this->assertFalse($item['expired']);
+            $this->assertStringStartsWith('/api/v1/ticket/attachment/' . $item['id'] . '?', $item['url']);
+            $this->assertStringStartsWith('/api/v1/ticket/attachment/' . $item['id'] . '?', $userFetch[$idx]['url']);
+            $this->get($item['url'])->assertOk();
+            $this->get($userFetch[$idx]['url'])->assertOk();
+        }
+
+        Queue::assertPushed(SendEmailJob::class, function (SendEmailJob $job) use ($user, $attachments) {
+            $params = $this->extractEmailJobParams($job);
+            $templateValue = $params['template_value'] ?? [];
+            $content = (string) ($templateValue['content'] ?? '');
+            $inlineImages = $params['inline_images'] ?? [];
+
+            if (($params['email'] ?? null) !== $user->email) {
+                return false;
+            }
+            if (($templateValue['content_mode'] ?? null) !== 'html') {
+                return false;
+            }
+            if (
+                !str_contains($content, '請確認這兩張截圖')
+                || str_contains($content, '[附圖片]')
+                || str_contains($content, 'http://')
+                || str_contains($content, 'https://')
+                || str_contains($content, '<a ')
+                || str_contains($content, '/api/v1/ticket/attachment/')
+                || str_contains($content, "\n")
+            ) {
+                return false;
+            }
+
+            if (count($inlineImages) !== 2) {
+                return false;
+            }
+            foreach ($inlineImages as $idx => $item) {
+                $expectedExt = $attachments[$idx]->mime_type === 'image/png' ? 'png' : 'jpg';
+                $expectedCid = 'ticket-attachment-' . $attachments[$idx]->id . '.' . $expectedExt;
+                if (($item['cid'] ?? null) !== $expectedCid) {
+                    return false;
+                }
+                if (($item['path'] ?? null) !== $attachments[$idx]->storage_path) {
+                    return false;
+                }
+                if (($item['mime_type'] ?? null) !== $attachments[$idx]->mime_type) {
+                    return false;
+                }
+                if (!str_contains($content, '<img src="cid:' . $expectedCid . '"')) {
+                    return false;
+                }
+            }
+
+            return true;
+        });
+    }
+
+    public function test_admin_reply_with_text_and_images_dispatches_cn_email_for_cn_user(): void
+    {
+        $user = $this->user('cn-customer@example.test', false, 'CN');
+        $admin = $this->user('admin@example.test', true);
+        $ticket = $this->ticket($user);
+
+        Sanctum::actingAs($admin);
+        $this->post($this->adminTicketRoute('reply'), [
+            'id' => $ticket->id,
+            'message' => '请查看截图',
+            'attachments' => [$this->pngFile('cn-note.png')],
+        ], ['Accept' => 'application/json'])->assertOk()->assertJsonPath('data', true);
+
+        Queue::assertPushed(SendEmailJob::class, function (SendEmailJob $job) use ($user) {
+            $params = $this->extractEmailJobParams($job);
+            $templateValue = $params['template_value'] ?? [];
+            $content = (string) ($templateValue['content'] ?? '');
+
+            return ($params['email'] ?? null) === $user->email
+                && ($templateValue['content_mode'] ?? null) === 'html'
+                && str_contains($content, '请查看截图')
+                && !str_contains($content, '[附图片]')
+                && !str_contains($content, 'http://')
+                && !str_contains($content, 'https://')
+                && str_contains($content, '<img src="cid:');
+        });
+    }
+
+    public function test_admin_reply_supports_images_only_and_rejects_empty_without_images(): void
+    {
+        $twUser = $this->user('tw-only@example.test', false, 'TW');
+        $cnUser = $this->user('cn-only@example.test', false, null);
+        $admin = $this->user('admin@example.test', true);
+        $twTicket = $this->ticket($twUser);
+        $cnTicket = $this->ticket($cnUser);
+
+        Sanctum::actingAs($admin);
+
+        // Empty or missing message without attachments -> 422
+        $this->post($this->adminTicketRoute('reply'), [
+            'id' => $twTicket->id,
+            'message' => '',
+        ], ['Accept' => 'application/json'])
+            ->assertStatus(422)
+            ->assertJsonPath('message', '消息或图片不能同时为空');
+
+        $this->post($this->adminTicketRoute('reply'), [
+            'id' => $twTicket->id,
+            'message' => '   ',
+        ], ['Accept' => 'application/json'])
+            ->assertStatus(422)
+            ->assertJsonPath('message', '消息或图片不能同时为空');
+
+        $this->post($this->adminTicketRoute('reply'), [
+            'id' => $twTicket->id,
+        ], ['Accept' => 'application/json'])
+            ->assertStatus(422)
+            ->assertJsonPath('message', '消息或图片不能同时为空');
+
+        // TW user: empty message + single attachment field
+        $this->post($this->adminTicketRoute('reply'), [
+            'id' => $twTicket->id,
+            'message' => '',
+            'attachment' => $this->jpgFile('tw-only.jpg'),
+        ], ['Accept' => 'application/json'])->assertOk()->assertJsonPath('data', true);
+
+        $twReply = TicketMessage::where('ticket_id', $twTicket->id)->orderByDesc('id')->firstOrFail();
+        $this->assertSame('', $twReply->message);
+        $this->assertCount(1, $twReply->attachments);
+
+        Queue::assertPushed(SendEmailJob::class, function (SendEmailJob $job) use ($twUser, $twReply) {
+            $params = $this->extractEmailJobParams($job);
+            $templateValue = $params['template_value'] ?? [];
+            $content = (string) ($templateValue['content'] ?? '');
+            $attachmentId = $twReply->attachments->first()->id;
+
+            return ($params['email'] ?? null) === $twUser->email
+                && ($templateValue['content_mode'] ?? null) === 'html'
+                && str_contains($content, '回覆內容：')
+                && !str_contains($content, '[圖片附件]')
+                && !str_contains($content, 'http://')
+                && !str_contains($content, 'https://')
+                && str_contains($content, '<img src="cid:ticket-attachment-' . $attachmentId . '.jpg"');
+        });
+
+        // CN user: omitted message + attachments[]
+        $this->post($this->adminTicketRoute('reply'), [
+            'id' => $cnTicket->id,
+            'attachments' => [$this->pngFile('cn-only.png')],
+        ], ['Accept' => 'application/json'])->assertOk()->assertJsonPath('data', true);
+
+        $cnReply = TicketMessage::where('ticket_id', $cnTicket->id)->orderByDesc('id')->firstOrFail();
+        $this->assertSame('', $cnReply->message);
+        $this->assertCount(1, $cnReply->attachments);
+
+        Queue::assertPushed(SendEmailJob::class, function (SendEmailJob $job) use ($cnUser, $cnReply) {
+            $params = $this->extractEmailJobParams($job);
+            $templateValue = $params['template_value'] ?? [];
+            $content = (string) ($templateValue['content'] ?? '');
+            $attachmentId = $cnReply->attachments->first()->id;
+
+            return ($params['email'] ?? null) === $cnUser->email
+                && ($templateValue['content_mode'] ?? null) === 'html'
+                && str_contains($content, '回复内容：')
+                && !str_contains($content, '[图片附件]')
+                && !str_contains($content, 'http://')
+                && !str_contains($content, 'https://')
+                && str_contains($content, '<img src="cid:ticket-attachment-' . $attachmentId . '.png"');
+        });
+    }
+
+    public function test_admin_reply_rejects_invalid_format_count_size_and_quota_without_orphans(): void
+    {
+        $user = $this->user('quota-customer@example.test');
+        $admin = $this->user('admin@example.test', true);
+        $ticket = $this->ticket($user);
+        $replyUrl = $this->adminTicketRoute('reply');
+
+        Sanctum::actingAs($admin);
+
+        // Disallowed formats: .webp and .gif
+        $this->post($replyUrl, [
+            'id' => $ticket->id,
+            'message' => 'Bad webp',
+            'attachments' => [$this->makeUploadedFile('bad.webp', base64_decode(self::WEBP_BASE64, true), 'image/webp')],
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+
+        $this->post($replyUrl, [
+            'id' => $ticket->id,
+            'message' => 'Bad gif',
+            'attachments' => [$this->makeUploadedFile('bad.gif', base64_decode(self::GIF_BASE64, true), 'image/gif')],
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+
+        // More than 3 images
+        $this->post($replyUrl, [
+            'id' => $ticket->id,
+            'message' => 'Too many',
+            'attachments' => [
+                $this->pngFile('1.png'),
+                $this->pngFile('2.png'),
+                $this->pngFile('3.png'),
+                $this->pngFile('4.png'),
+            ],
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+
+        // Combined size > 10 MB
+        $this->post($replyUrl, [
+            'id' => $ticket->id,
+            'message' => 'Too large',
+            'attachments' => [
+                $this->pngFile('part1.png', 6 * 1024 * 1024),
+                $this->pngFile('part2.png', 6 * 1024 * 1024),
+            ],
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+
+        $this->assertSame(0, TicketAttachment::count());
+        $this->assertSame([], Storage::disk('local')->allFiles());
+
+        // Cumulative limit: 15 allowed, 16th rejected
+        $initialMessage = TicketMessage::where('ticket_id', $ticket->id)->firstOrFail();
+        for ($i = 0; $i < 14; $i++) {
+            $this->seedAttachment($ticket, $initialMessage);
+        }
+
+        $this->post($replyUrl, [
+            'id' => $ticket->id,
+            'message' => '15th attachment allowed',
+            'attachments' => [$this->pngFile('fifteenth.png')],
+        ], ['Accept' => 'application/json'])->assertOk();
+
+        $this->assertSame(15, TicketAttachment::where('ticket_id', $ticket->id)->count());
+
+        $this->post($replyUrl, [
+            'id' => $ticket->id,
+            'message' => '16th attachment rejected',
+            'attachments' => [$this->pngFile('sixteenth.png')],
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+
+        $this->assertSame(15, TicketAttachment::where('ticket_id', $ticket->id)->count());
+        $this->assertCount(15, Storage::disk('local')->allFiles());
+    }
+
+    public function test_admin_plain_text_reply_and_reopen_closed_ticket_remain_compatible(): void
+    {
+        $user = $this->user('closed-customer@example.test', false, 'TW');
+        $admin = $this->user('admin@example.test', true);
+        $ticket = $this->ticket($user, Ticket::STATUS_CLOSED);
+
+        Sanctum::actingAs($admin);
+        $this->post($this->adminTicketRoute('reply'), [
+            'id' => $ticket->id,
+            'message' => '已重新開啟工單並處理中',
+        ], ['Accept' => 'application/json'])->assertOk()->assertJsonPath('data', true);
+
+        $ticket->refresh();
+        $this->assertSame(Ticket::STATUS_OPENING, (int) $ticket->status);
+        $this->assertSame(Ticket::REPLY_STATUS_REPLIED, (int) $ticket->reply_status);
+
+        Queue::assertPushed(SendEmailJob::class, function (SendEmailJob $job) use ($user) {
+            $params = $this->extractEmailJobParams($job);
+            $content = (string) ($params['template_value']['content'] ?? '');
+
+            return ($params['email'] ?? null) === $user->email
+                && str_contains($content, '已重新開啟工單並處理中')
+                && !str_contains($content, '[附圖片]')
+                && !str_contains($content, '[圖片附件]')
+                && !str_contains($content, '[附图片]')
+                && !str_contains($content, '[图片附件]');
+        });
+
+        // Legacy 3-argument direct service call remains compatible
+        app(TicketService::class)->replyByAdmin($ticket->id, 'Direct 3-arg reply', $admin->id);
+        $this->assertSame(3, TicketMessage::where('ticket_id', $ticket->id)->count());
     }
 }

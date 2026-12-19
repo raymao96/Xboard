@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
 
 class MailService
 {
@@ -303,19 +304,25 @@ class MailService
             ? "db:{$theme}:{$templateName}"
             : "mail.{$theme}.{$templateName}";
 
+        $inlineImages = isset($params['inline_images']) && is_array($params['inline_images'])
+            ? $params['inline_images']
+            : [];
+
         try {
             if ($dbTemplate) {
                 $renderVars = self::buildSafeVars($templateValue);
                 $renderedContent = self::renderPlaceholders($dbTemplate->content, $renderVars);
-                Mail::html($renderedContent, function ($message) use ($email, $subject) {
+                Mail::html($renderedContent, function ($message) use ($email, $subject, $inlineImages) {
                     $message->to($email)->subject($subject);
+                    self::attachInlineImages($message, $inlineImages);
                 });
             } else {
                 Mail::send(
                     $loggedTemplate,
                     $templateValue,
-                    function ($message) use ($email, $subject) {
+                    function ($message) use ($email, $subject, $inlineImages) {
                         $message->to($email)->subject($subject);
+                        self::attachInlineImages($message, $inlineImages);
                     }
                 );
             }
@@ -409,5 +416,48 @@ class MailService
             $safe['content'] = ($contentMode === 'html') ? $content : nl2br($content);
         }
         return $safe;
+    }
+
+    /**
+     * Embed inline MIME images (cid:) from local storage so email clients render
+     * images directly without exposing any backend or proxy domain URL.
+     */
+    private static function attachInlineImages($message, array $inlineImages): void
+    {
+        if (empty($inlineImages)) {
+            return;
+        }
+
+        $symfonyMessage = $message->getSymfonyMessage();
+        foreach ($inlineImages as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $diskName = (string) ($item['disk'] ?? TicketAttachmentService::DISK);
+            $path = (string) ($item['path'] ?? '');
+            $cid = (string) ($item['cid'] ?? '');
+            $mimeType = (string) ($item['mime_type'] ?? '');
+
+            if (
+                $path === ''
+                || $cid === ''
+                || !str_starts_with($path, TicketAttachmentService::STORAGE_PREFIX . '/')
+                || str_contains($path, '..')
+            ) {
+                continue;
+            }
+
+            $disk = Storage::disk($diskName);
+            if (!$disk->exists($path)) {
+                continue;
+            }
+
+            $fullPath = $disk->path($path);
+            if (!is_file($fullPath)) {
+                continue;
+            }
+
+            $symfonyMessage->embedFromPath($fullPath, $cid, $mimeType !== '' ? $mimeType : null);
+        }
     }
 }
