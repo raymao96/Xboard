@@ -53,9 +53,9 @@ class UserRoute
             // Notice
             $router->get('/notice/fetch', [NoticeController::class, 'fetch']);
             // Ticket
-            $router->post('/ticket/reply', [TicketController::class, 'reply']);
+            $router->post('/ticket/reply', [TicketController::class, 'reply'])->middleware('throttle:5,1');
             $router->post('/ticket/close', [TicketController::class, 'close']);
-            $router->post('/ticket/save', [TicketController::class, 'save']);
+            $router->post('/ticket/save', [TicketController::class, 'save'])->middleware('throttle:5,1');
             $router->get('/ticket/fetch', [TicketController::class, 'fetch']);
             $router->post('/ticket/withdraw', [TicketController::class, 'withdraw']);
             // Server

@@ -216,4 +216,10 @@ return [
 
     'max_execution_time' => (int) env('OCTANE_MAX_EXECUTION_TIME', 60),
 
+    'swoole' => [
+        'options' => [
+            'package_max_length' => 16 * 1024 * 1024,
+        ],
+    ],
+
 ];

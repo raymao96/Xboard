@@ -9,6 +9,7 @@ use App\Http\Resources\TicketResource;
 use App\Models\Ticket;
 use App\Models\TicketMessage;
 use App\Models\User;
+use App\Services\TicketAttachmentService;
 use App\Services\TicketService;
 use App\Utils\Dict;
 use Illuminate\Http\Request;
@@ -31,12 +32,14 @@ class TicketController extends Controller
             }
 
             // 確定存在後才載入關聯
-            $ticket->load('message');
-
-            $ticket['message'] = TicketMessage::where('ticket_id', $ticket->id)->get();
-            $ticket['message']->each(function ($message) use ($ticket) {
+            $messages = TicketMessage::with('attachments')
+                ->where('ticket_id', $ticket->id)
+                ->get();
+            $messages->each(function ($message) use ($ticket) {
+                $message->setRelation('ticket', $ticket);
                 $message['is_me'] = ($message['user_id'] == $ticket->user_id);
             });
+            $ticket['message'] = $messages;
             return $this->success(TicketResource::make($ticket)->additional(['message' => true]));
         }
         $ticket = Ticket::where('user_id', $request->user()->id)
@@ -47,12 +50,14 @@ class TicketController extends Controller
 
     public function save(TicketSave $request)
     {
+        $attachments = app(TicketAttachmentService::class)->extractFiles($request);
         $ticketService = new TicketService();
         $ticket = $ticketService->createTicket(
             $request->user()->id,
             $request->input('subject'),
             $request->input('level'),
-            $request->input('message')
+            $request->input('message'),
+            $attachments
         );
         HookManager::call('ticket.create.after', $ticket);
         return $this->success(true);
@@ -64,7 +69,10 @@ class TicketController extends Controller
         if (empty($request->input('id'))) {
             return $this->fail([400, __('Invalid parameter')]);
         }
-        if (empty($request->input('message'))) {
+        $rawMessage = $request->input('message');
+        $message = is_string($rawMessage) ? $rawMessage : '';
+        $attachments = app(TicketAttachmentService::class)->extractFiles($request);
+        if (trim($message) === '' && empty($attachments)) {
             return $this->fail([400, __('Message cannot be empty')]);
         }
         $ticket = Ticket::where('id', $request->input('id'))
@@ -83,8 +91,9 @@ class TicketController extends Controller
         if (
             !$ticketService->reply(
                 $ticket,
-                $request->input('message'),
-                $request->user()->id
+                $message,
+                $request->user()->id,
+                $attachments
             )
         ) {
             return $this->fail([400, __('Ticket reply failed')]);

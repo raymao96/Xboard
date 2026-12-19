@@ -5,6 +5,7 @@ use App\Http\Controllers\V1\Guest\CommController;
 use App\Http\Controllers\V1\Guest\PaymentController;
 use App\Http\Controllers\V1\Guest\PlanController;
 use App\Http\Controllers\V1\Guest\TelegramController;
+use App\Http\Controllers\V1\Guest\TicketAttachmentController;
 use Illuminate\Contracts\Routing\Registrar;
 
 class GuestRoute
@@ -23,5 +24,10 @@ class GuestRoute
             // Comm
             $router->get('/comm/config', [CommController::class, 'config']);
         });
+
+        // Signed ticket attachment streaming
+        $router->get('/ticket/attachment/{id}', [TicketAttachmentController::class, 'show'])
+            ->whereNumber('id')
+            ->name('ticket.attachment.show');
     }
 }

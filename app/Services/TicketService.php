@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Exceptions\ApiException;
 use App\Jobs\SendEmailJob;
 use App\Models\Ticket;
+use App\Models\TicketAttachment;
 use App\Models\TicketMessage;
 use App\Models\User;
 use Illuminate\Support\Facades\Cache;
@@ -13,10 +14,27 @@ use App\Services\Plugin\HookManager;
 
 class TicketService
 {
-    public function reply($ticket, $message, $userId)
+    private TicketAttachmentService $attachmentService;
+
+    public function __construct(?TicketAttachmentService $attachmentService = null)
     {
+        $this->attachmentService = $attachmentService ?? app(TicketAttachmentService::class);
+    }
+
+    public function reply($ticket, $message, $userId, array $attachments = [])
+    {
+        $validatedAttachments = $this->attachmentService->validateFiles($attachments, (int) $ticket->id);
+        $storedPaths = [];
+
         try {
             DB::beginTransaction();
+            $lockedTicket = Ticket::where('id', $ticket->id)->lockForUpdate()->first();
+            if (!$lockedTicket) {
+                throw new \Exception('Ticket not found');
+            }
+            if (!empty($validatedAttachments)) {
+                $this->attachmentService->assertTicketAttachmentQuota((int) $lockedTicket->id, count($validatedAttachments));
+            }
             $ticketMessage = TicketMessage::create([
                 'user_id' => $userId,
                 'ticket_id' => $ticket->id,
@@ -30,10 +48,30 @@ class TicketService
             if (!$ticketMessage || !$ticket->save()) {
                 throw new \Exception();
             }
+            if (!empty($validatedAttachments)) {
+                $stored = $this->attachmentService->storeValidatedFiles($validatedAttachments);
+                $storedPaths = $stored['paths'];
+                foreach ($stored['records'] as $record) {
+                    TicketAttachment::create([
+                        'ticket_id' => $ticket->id,
+                        'ticket_message_id' => $ticketMessage->id,
+                        'user_id' => $userId,
+                        'original_name' => $record['original_name'],
+                        'storage_path' => $record['storage_path'],
+                        'mime_type' => $record['mime_type'],
+                        'size' => $record['size'],
+                    ]);
+                }
+            }
             DB::commit();
             return $ticketMessage;
-        } catch (\Exception $e) {
+        } catch (ApiException $e) {
             DB::rollback();
+            $this->attachmentService->cleanupPaths($storedPaths);
+            throw $e;
+        } catch (\Throwable $e) {
+            DB::rollback();
+            $this->attachmentService->cleanupPaths($storedPaths);
             return false;
         }
     }
@@ -84,8 +122,11 @@ class TicketService
         }
     }
 
-    public function createTicket($userId, $subject, $level, $message)
+    public function createTicket($userId, $subject, $level, $message, array $attachments = [])
     {
+        $validatedAttachments = $this->attachmentService->validateFiles($attachments);
+        $storedPaths = [];
+
         try {
             DB::beginTransaction();
             if (Ticket::where('status', 0)->where('user_id', $userId)->lockForUpdate()->first()) {
@@ -111,10 +152,26 @@ class TicketService
                 DB::rollBack();
                 throw new ApiException(__('Failed to create ticket message'));
             }
+            if (!empty($validatedAttachments)) {
+                $stored = $this->attachmentService->storeValidatedFiles($validatedAttachments);
+                $storedPaths = $stored['paths'];
+                foreach ($stored['records'] as $record) {
+                    TicketAttachment::create([
+                        'ticket_id' => $ticket->id,
+                        'ticket_message_id' => $ticketMessage->id,
+                        'user_id' => $userId,
+                        'original_name' => $record['original_name'],
+                        'storage_path' => $record['storage_path'],
+                        'mime_type' => $record['mime_type'],
+                        'size' => $record['size'],
+                    ]);
+                }
+            }
             DB::commit();
             return $ticket;
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             DB::rollBack();
+            $this->attachmentService->cleanupPaths($storedPaths);
             throw $e;
         }
     }
